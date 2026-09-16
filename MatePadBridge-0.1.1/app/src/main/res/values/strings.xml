@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">MatePad Bridge</string>
-    <string name="channel_name">MatePad 投递</string>
-    <string name="channel_description">新照片投递提示</string>
-    <string name="channel_service">MatePad Bridge 服务</string>
-</resources>
