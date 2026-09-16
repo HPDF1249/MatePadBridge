@@ -1,20 +1,11 @@
 package com.example.matepadbridge;
 
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
-import android.app.Service;
-import android.content.ContentResolver;
-import android.content.Context;
-import android.content.Intent;
+import android.app.*;
+import android.content.*;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.net.Uri;
-import android.os.Build;
-import android.os.Handler;
-import android.os.IBinder;
-import android.os.Looper;
+import android.os.*;
 import android.provider.MediaStore;
 
 import java.util.HashSet;
@@ -22,15 +13,15 @@ import java.util.Set;
 
 public class PhotoWatchService extends Service {
     private static final String CHANNEL = "matepad_bridge";
-    private static final String SERVICE_CHANNEL = "matepad_bridge_service";
     private static final int FG_ID = 7001;
     private static final int PHOTO_BASE_ID = 8000;
     private static final String PREF = "state";
     private static final String ENABLED_AT = "enabled_at";
+    private static final String SEEN = "seen_uris";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Set<String> pending = new HashSet<>();
     private ContentObserver observer;
+    private final Set<String> processing = new HashSet<>();
     private int notificationSeq = 0;
 
     @Override public void onCreate() {
@@ -47,48 +38,42 @@ public class PhotoWatchService extends Service {
             }
         };
 
-        ContentResolver cr = getContentResolver();
-        cr.registerContentObserver(
+        getContentResolver().registerContentObserver(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer);
-    }
-
-    private void createChannels() {
-        NotificationManager nm = getSystemService(NotificationManager.class);
-
-        NotificationChannel service = new NotificationChannel(
-                SERVICE_CHANNEL, getString(R.string.channel_service),
-                NotificationManager.IMPORTANCE_LOW);
-        service.setShowBadge(false);
-        nm.createNotificationChannel(service);
-
-        NotificationChannel photos = new NotificationChannel(
-                CHANNEL, getString(R.string.channel_name),
-                NotificationManager.IMPORTANCE_HIGH);
-        photos.setDescription(getString(R.string.channel_description));
-        photos.setShowBadge(true);
-        nm.createNotificationChannel(photos);
     }
 
     private Notification foregroundNotification() {
         Intent i = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, i,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, SERVICE_CHANNEL)
+        return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setContentTitle("MatePad Bridge")
-                .setContentText("正在监听新照片")
+                .setContentText("正在等待新照片")
                 .setOngoing(true)
                 .setContentIntent(pi)
                 .build();
     }
 
+    private void createChannels() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel(
+                CHANNEL, getString(R.string.channel_name),
+                NotificationManager.IMPORTANCE_DEFAULT));
+    }
+
     private void handleMediaChange(Uri changed) {
         if (!isEnabled()) return;
+
         Uri item = extractItemUri(changed);
         if (item != null) {
-            inspectAfterWrite(item, 0);
+            scheduleInspect(item);
         } else {
-            handler.postDelayed(this::queryRecentImages, 500);
+            // Fallback only looks at a small recent window.
+            handler.removeCallbacksAndMessages("recent_query");
+            Message msg = handler.obtainMessage();
+            msg.obj = "recent_query";
+            handler.postDelayed(this::queryRecentImages, 1000);
         }
     }
 
@@ -104,44 +89,75 @@ public class PhotoWatchService extends Service {
         }
     }
 
-    private void inspectAfterWrite(Uri uri, int attempt) {
-        if (uri == null || pending.contains(uri.toString())) return;
+    private void scheduleInspect(Uri uri) {
+        String key = uri.toString();
+        if (isSeen(key) || processing.contains(key)) return;
+        processing.add(key);
 
+        // Debounce repeated MediaStore callbacks for the same image.
+        handler.postDelayed(() -> inspectAfterWrite(uri, 0), 900);
+    }
+
+    private void inspectAfterWrite(Uri uri, int attempt) {
+        Photo p = readPhoto(uri);
+        if (p == null) {
+            if (attempt < 6) {
+                handler.postDelayed(() -> inspectAfterWrite(uri, attempt + 1), 600);
+            } else {
+                processing.remove(uri.toString());
+            }
+            return;
+        }
+
+        if (!isCameraImage(p) || !isNewEnough(p) || p.size <= 0) {
+            processing.remove(uri.toString());
+            return;
+        }
+
+        // Wait until MediaStore reports a stable file size.
+        long size1 = p.size;
         handler.postDelayed(() -> {
-            Photo p = readPhoto(uri);
-            if (p == null) {
+            Photo p2 = readPhoto(uri);
+            if (p2 == null) {
                 if (attempt < 6) inspectAfterWrite(uri, attempt + 1);
+                else processing.remove(uri.toString());
                 return;
             }
-            if (!isCameraImage(p) || !isNewEnough(p) || p.size <= 0) return;
 
-            // MediaStore can emit a row before the camera has finished writing.
-            // Confirm that the reported size is stable across two reads.
-            long size1 = p.size;
-            handler.postDelayed(() -> {
-                Photo p2 = readPhoto(uri);
-                if (p2 == null) return;
-                if (p2.size != size1) {
-                    if (attempt < 6) inspectAfterWrite(uri, attempt + 1);
-                    return;
+            if (p2.size != size1) {
+                if (attempt < 6) {
+                    handler.postDelayed(() -> inspectAfterWrite(uri, attempt + 1), 500);
+                } else {
+                    processing.remove(uri.toString());
                 }
-                pending.add(uri.toString());
-                showPhotoNotification(p2);
-            }, 450);
-        }, Math.min(900, 250L + attempt * 120L));
+                return;
+            }
+
+            if (isSeen(uri.toString())) {
+                processing.remove(uri.toString());
+                return;
+            }
+
+            markSeen(uri.toString());
+            processing.remove(uri.toString());
+            showPhotoNotification(p2);
+        }, 450);
     }
 
     private void queryRecentImages() {
+        if (!isEnabled()) return;
+
         Uri base = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
         String[] proj = {MediaStore.Images.Media._ID};
         try (Cursor c = getContentResolver().query(
-                base, proj, null, null, MediaStore.Images.Media.DATE_ADDED + " DESC")) {
+                base, proj, null, null,
+                MediaStore.Images.Media.DATE_ADDED + " DESC")) {
             if (c == null) return;
             int id = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID);
             int count = 0;
             while (c.moveToNext() && count++ < 12) {
                 Uri u = Uri.withAppendedPath(base, c.getString(id));
-                inspectAfterWrite(u, 0);
+                scheduleInspect(u);
             }
         } catch (Exception ignored) {}
     }
@@ -156,8 +172,7 @@ public class PhotoWatchService extends Service {
         String rel = p.relativePath == null ? "" : p.relativePath;
         return rel.equalsIgnoreCase("DCIM/Camera/")
                 || rel.equalsIgnoreCase("DCIM/Camera")
-                || (rel.toLowerCase().contains("dcim") &&
-                    rel.toLowerCase().contains("camera"));
+                || p.displayName.toLowerCase().startsWith("img_");
     }
 
     private Photo readPhoto(Uri uri) {
@@ -227,11 +242,32 @@ public class PhotoWatchService extends Service {
         getSystemService(NotificationManager.class).notify(id, n);
     }
 
+    private boolean isSeen(String uri) {
+        return getSharedPreferences(PREF, MODE_PRIVATE)
+                .getStringSet(SEEN, new HashSet<>()).contains(uri);
+    }
+
+    private void markSeen(String uri) {
+        Set<String> old = getSharedPreferences(PREF, MODE_PRIVATE)
+                .getStringSet(SEEN, new HashSet<>());
+        Set<String> copy = new HashSet<>(old);
+        copy.add(uri);
+
+        // Keep a bounded history so preferences cannot grow indefinitely.
+        if (copy.size() > 1000) {
+            copy = new HashSet<>();
+            copy.add(uri);
+        }
+
+        getSharedPreferences(PREF, MODE_PRIVATE)
+                .edit().putStringSet(SEEN, copy).apply();
+    }
+
     public static void enable(Context c) {
-        c.getSharedPreferences(PREF, MODE_PRIVATE)
+        c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean("enabled", true)
-                .putLong(ENABLED_AT, (System.currentTimeMillis() / 1000L) + 1)
+                .putLong(ENABLED_AT, System.currentTimeMillis() / 1000L)
                 .apply();
 
         Intent i = new Intent(c, PhotoWatchService.class);
@@ -240,7 +276,7 @@ public class PhotoWatchService extends Service {
     }
 
     public static void disable(Context c) {
-        c.getSharedPreferences(PREF, MODE_PRIVATE)
+        c.getSharedPreferences(PREF, Context.MODE_PRIVATE)
                 .edit().putBoolean("enabled", false).apply();
         c.stopService(new Intent(c, PhotoWatchService.class));
     }
@@ -262,8 +298,6 @@ public class PhotoWatchService extends Service {
     @Override public IBinder onBind(Intent intent) { return null; }
 
     static class Photo {
-        Uri uri;
-        String displayName, relativePath, mime;
-        long size, dateAdded;
+        Uri uri; String displayName, relativePath, mime; long size, dateAdded;
     }
 }
