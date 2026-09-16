@@ -1,34 +1,44 @@
-# MatePad Bridge 0.1.2
+# MatePad Bridge 0.2.0
 
-这是针对 Redmi K70 Ultra + LocalSend + Huawei MatePad Pro 2024 的第一轮修正版。
+目标设备：Redmi K70 Ultra → Huawei MatePad Pro 2024（MatePad 端继续运行 LocalSend）。
 
-## 0.1.2 修复
+## 核心变化
 
-- 修复通知“立即发送 / 不发送”无反应：正式注册 BroadcastReceiver。
-- 立即发送时显式向 LocalSend 授权读取 `content://` URI。
-- 修复同一张照片因 MediaStore 多次回调而连续产生多条通知的问题。
-- 增加 URI 去重和短暂防抖。
-- 只查询最近 12 张图片作为事件不带具体 URI 时的兜底，不扫描整个相册。
-- 等待照片大小稳定后再通知。
-- 保持原照片不移动、不复制、不删除。
-- 只处理开启投递之后新增的照片。
+0.2.0 不再通过 Android ACTION_SEND 打开 K70 上的 LocalSend。
+MatePad Bridge 自己实现 LocalSend v2 发送端：
 
-## 当前功能
+1. UDP 组播发现 LocalSend 设备（224.0.0.167:53317）
+2. 必要时对当前 /24 网段执行短时兜底探测
+3. 记住目标设备 fingerprint / IP / protocol / port
+4. 调用 `/api/localsend/v2/prepare-upload`
+5. 调用 `/api/localsend/v2/upload`
+6. 把照片直接发送给 MatePad 上的 LocalSend
 
-- ON/OFF 总开关
-- 新照片检测
-- 通知
+## 第一次安装后的步骤
+
+1. 打开 MatePad 上的 LocalSend。
+2. K70 打开 MatePad Bridge。
+3. 点击“搜索并设置 MatePad”。
+4. 在设备列表中点选 MatePad。
+5. 点击“开启照片投递”。
+6. 单拍一张照片测试。
+
+新照片通知提供：
 - 立即发送
+- 稍后发送
 - 不发送
-- LocalSend 直接接收照片 URI
 
-## 尚未加入
+通知按钮现在直接进入已经运行的前台 Service，不再依赖 BroadcastReceiver 再启动其它 App，
+用于减少 HyperOS 下按钮偶发无响应的问题。
 
-- 稍后发送持久队列
-- LocalSend/MatePad 可达状态
-- 自动恢复未发送队列
-- 快速连拍完整批处理 UI
+## 队列
 
-## 构建
+“稍后发送”或设备不可达时会持久保存在 SQLite 队列。
+只要总开关 ON，服务每 20 秒尝试恢复发送。
+总开关 OFF 时停止服务，但队列不会删除；再次 ON 会恢复。
 
-本项目可通过 `.github/workflows/build.yml` 在 GitHub Actions 云端构建，无需 Android Studio。
+## 当前已知限制
+
+- 如果 MatePad 的 LocalSend 开启了 PIN，0.2.0 会保留队列并提示；PIN 输入将在后续版本加入。
+- LocalSend 接收端如果没有开启“快速保存/自动接受”一类选项，MatePad 端仍可能需要确认接收；这是接收端策略。
+- 复杂网络、访客 Wi‑Fi/AP 隔离可能阻止局域网发现。
