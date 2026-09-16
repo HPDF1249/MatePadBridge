@@ -1,0 +1,14 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.example.matepadbridge'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.example.matepadbridge'
+        minSdk 29
+        targetSdk 35
+        versionCode 11
+        versionName '0.1.1'
+    }
+}
